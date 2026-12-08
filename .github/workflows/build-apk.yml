@@ -1,0 +1,152 @@
+name: Build Cowrelaa APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "apps/tracedraw/**"
+      - "crates/**"
+      - "vendor/**"
+      - "packaging/android/**"
+      - "scripts/android/build-cowrelaa.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cowrelaa-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Cowrelaa APK (ARM64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Finds the real project folder, whatever way the files were uploaded:
+      #   1. files directly in the repository root (the normal case)
+      #   2. files inside one subfolder (a folder was uploaded, not its contents)
+      #   3. the source ZIP uploaded as a single file (it is unpacked here)
+      # If nothing matches, it prints what the repository really contains.
+      - name: Locate Cowrelaa project folder
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find_root() {
+            # $1: folder to search. Prints the first folder that looks like the project.
+            local f d
+            while IFS= read -r f; do
+              d=$(dirname "$f")
+              if [ -d "$d/apps/tracedraw" ] && [ -f "$d/scripts/android/build-cowrelaa.sh" ]; then
+                echo "$d"
+                return 0
+              fi
+            done < <(find "$1" -maxdepth 3 -type f -name Cargo.toml 2>/dev/null | sort)
+            return 0
+          }
+
+          root="$(find_root .)"
+
+          if [ -z "$root" ]; then
+            echo "Project not found in the repository files; looking for a source ZIP..."
+            zips="$(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | sort)"
+            while IFS= read -r z; do
+              [ -n "$z" ] || continue
+              listing="$(unzip -Z1 "$z" 2>/dev/null || true)"
+              if grep -q 'scripts/android/build-cowrelaa.sh' <<< "$listing"; then
+                dest="$RUNNER_TEMP/cowrelaa-src"
+                rm -rf "$dest"; mkdir -p "$dest"
+                echo "Unpacking $z"
+                unzip -q -o "$z" -d "$dest"
+                root="$(find_root "$dest")"
+                [ -z "$root" ] || break
+              fi
+            done <<< "$zips"
+          fi
+
+          if [ -z "$root" ]; then
+            echo "::error title=Cowrelaa source not found::Cargo.toml / apps / crates / scripts are not in this repository. Upload ALL files from Cowrelaa-Source.zip to the repository root (see the file list printed above)."
+            echo "---- repository root ----"
+            ls -la
+            echo "---- two levels deep ----"
+            find . -maxdepth 2 -not -path './.git' -not -path './.git/*' | sort | head -100
+            exit 1
+          fi
+
+          root="$(cd "$root" && pwd)"
+          echo "Project folder: $root"
+          echo "COWRELAA_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # v4 no longer requests Google's removed "tools" SDK package.
+      # The old v3 action fails with: Failed to find package 'tools'.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android platform, build tools, and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          echo "ANDROID_PLATFORM_JAR=$ANDROID_HOME/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+
+      - name: Set up Rust for Android ARM64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Fetch locked Rust dependencies
+        working-directory: ${{ env.COWRELAA_ROOT }}
+        run: cargo fetch --locked
+
+      - name: Build Cowrelaa APK
+        working-directory: ${{ env.COWRELAA_ROOT }}
+        env:
+          ANDROID_ABIS: arm64-v8a
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          # Public gateway URL only; never put provider API keys in this variable.
+          COWRELAA_AI_GATEWAY: ${{ vars.COWRELAA_AI_GATEWAY }}
+        run: sh scripts/android/build-cowrelaa.sh
+
+      - name: Verify APK package and signature
+        working-directory: ${{ env.COWRELAA_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=$(find dist-cowrelaa -maxdepth 1 -type f -name '*.apk' -print -quit)
+          test -n "$apk"
+          apksigner verify --verbose "$apk"
+          aapt2 dump badging "$apk" | grep -F "package: name='com.cowrelaa.app'"
+          aapt2 dump badging "$apk" | grep -F "application-label:'Cowrelaa'"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cowrelaa-APK
+          path: ${{ env.COWRELAA_ROOT }}/dist-cowrelaa/*.apk
+          if-no-files-found: error
+          retention-days: 14
